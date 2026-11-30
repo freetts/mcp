@@ -17,6 +17,8 @@ import { tmpdir } from "node:os";
 import { execFile } from "node:child_process";
 import { cues, toSrt, toVtt, timestamped, bySpeakerText, type Seg, type Word } from "./transcript.js";
 import { startJob, waitFor, handOut, forget, findJob, ownerOf, running, expectedSeconds, WAIT_MS, PER_OWNER, PER_SERVER, JOB_KEEP_MS, type Job } from "./jobs.js";
+import { runOrJoin, waitFor as waitRecording, delivered, progressLine, recKey, normScript, waitBudget, type RecJob, type Outcome } from "./recjobs.js";
+import { logLine } from "./log.js";
 
 export interface Caller {
   kind: "anon" | "key";
@@ -107,6 +109,8 @@ export const PROTECTED_TOOLS = new Set(["batch_text_to_speech", "dialogue_to_spe
 
 const text = (t: string): CallToolResult => ({ content: [{ type: "text", text: t }] });
 const fail = (t: string): CallToolResult => ({ content: [{ type: "text", text: t }], isError: true });
+/** A failure inside a recording job whose words go to the caller as they are. */
+class PlainFail extends Error {}
 const DASH = `${CONFIG.siteUrl}/dashboard`;
 const PRICING = `${CONFIG.siteUrl}/pricing`;
 const KEYS_HELP = `Get a key: ${DASH} (API keys). A free account has one key with 5,000 characters a day; PRO has HD voices, no watermark and 1,000,000 characters a month (${PRICING}).`;
@@ -238,6 +242,12 @@ const MALE = new Set("omar ben james john michael david daniel adam noah liam ol
 const genderFor = (name: string): "female" | "male" | null => { const n = name.toLowerCase().split(/\s+/)[0]; return FEMALE.has(n) ? "female" : MALE.has(n) ? "male" : null; };
 
 export function registerTools(server: McpServer, caller: Caller): void {
+  /** One log line per answer of a recording job (never the script itself). */
+  const recLog = (tool: string, job: RecJob<unknown>, joined: boolean, out: Outcome<unknown> | null) => logLine({
+    ev: "rec", tool, joined, outcome: !out ? "working" : out.ok ? "done" : "failed", job_s: Math.round((Date.now() - job.started) / 1000),
+    parts: job.progress.total ? `${job.progress.done}/${job.progress.total}` : undefined, calls: job.calls,
+    kind: caller.kind, platform: caller.platform || undefined, ip: caller.ip, ua: caller.userAgent,
+  });
   // ── list_voices ───────────────────────────────────────────────────────
   server.registerTool("list_voices", {
     title: "List FreeTTS voices",
@@ -604,16 +614,28 @@ export function registerTools(server: McpServer, caller: Caller): void {
       }
     }
     const pause = a.pause_ms ?? 600;
-    try {
+    const t0 = Date.now();
+    // 1.5.0: the recording is a job, so a long scene answers before the host gives up and
+    // the same call made again picks it up instead of recording it twice (src/recjobs.ts).
+    const { job, joined } = runOrJoin(recKey(caller.apiKey!, "dialogue_to_speech", { script: normScript(a.script), voices: a.voices, pause_ms: a.pause_ms, language: a.language }), "dialogue_to_speech", async () => {
       const r = await multivoice(caller.apiKey!, parsed.map((x, i) => ({ speaker: x!.who.slice(0, 40), voice: chosen[x!.who], text: x!.text, pause_after_ms: i === parsed.length - 1 ? 0 : pause, trim_edges: true })));
       let fileId = r.file_id;
       if (!fileId) {
         const sa = r.segment_audio || [];
-        if (!sa.length) return fail("FreeTTS returned no audio for the dialogue.");
+        if (!sa.length) throw new PlainFail("FreeTTS returned no audio for the dialogue.");
         const m = await merge(caller.apiKey!, sa.map((x, i) => ({ file_id: x.file_id, pause_after: i === sa.length - 1 ? 0 : pause / 1000 })), 0);
         fileId = m.file_id;
       }
-      const url = r.audio_url || audioUrl(fileId);
+      return { fileId, url: r.audio_url || audioUrl(fileId) };
+    });
+    const out = await waitRecording(job, waitBudget(caller) - (Date.now() - t0));
+    recLog("dialogue_to_speech", job, joined, out);
+    // The tool declares an output schema, so "still recording" goes back as an error result (the schema applies to finished results only).
+    if (!out) return fail(`Still recording the dialogue (this is not an error): ${parsed.length} lines, ${progressLine(job)}. Call dialogue_to_speech again now with exactly the same script and voices: the call picks up this recording and returns the file as soon as it is ready. Nothing is recorded or counted twice.`);
+    delivered(job);
+    if (!out.ok) return fail(out.error instanceof PlainFail ? out.error.message : apiErrorText(out.error, caller));
+    try {
+      const { fileId, url } = out.value;
       const fileName = clipFileName(parsed[0]!.text, fileId, "mp3");
       return {
         content: [
@@ -644,19 +666,35 @@ export function registerTools(server: McpServer, caller: Caller): void {
   }, async (a) => {
     if (caller.kind !== "key") return fail(`This tool needs a connected FreeTTS account. ${keysHelp(caller)}`);
     if (caller.plan === "free") return fail(`Script mode recording is part of FreeTTS PRO. The free plan can paste a script and see its timing on freetts.org/studio?mode=script; recording needs PRO: ${PRICING}`);
+    const t0 = Date.now();
+    const settings = {
+      lineVoice: steadyVoiceId(a.line_voice, DEFAULT_SETTINGS.lineVoice),
+      cueVoice: steadyVoiceId(a.cue_voice, DEFAULT_SETTINGS.cueVoice),
+      lineSpeed: a.speed ?? 0,
+      sentenceMs: a.sentence_pause_ms ?? DEFAULT_SETTINGS.sentenceMs,
+      paragraphMs: a.paragraph_pause_ms ?? DEFAULT_SETTINGS.paragraphMs,
+      countInSpoken: !!a.count_in && a.count_in !== "none",
+      countFrom: a.count_in && a.count_in !== "none" ? Number(a.count_in) : 3,
+      trackEnd: (a.track_end || "none") as "none" | "beep" | "end",
+      me: a.my_part || "",
+      myLines: (a.my_part ? "gap" : "read") as "gap" | "read",
+    };
+    // 1.5.0: the recording is a job, so a long script answers before the host gives up and
+    // the same call made again picks it up instead of recording it twice (src/recjobs.ts).
+    const { job, joined } = runOrJoin(recKey(caller.apiKey!, "script_to_tracks", { ...a, script: normScript(a.script) }), "script_to_tracks",
+      (p) => recordScript(caller.apiKey!, a.script, settings, (done, total) => { p.done = done; p.total = total; }));
+    const out = await waitRecording(job, waitBudget(caller) - (Date.now() - t0));
+    recLog("script_to_tracks", job, joined, out);
+    if (!out) {
+      return {
+        content: [{ type: "text", text: `Still recording (this is not an error): ${progressLine(job)}. Call script_to_tracks again now with exactly the same script and settings: the call picks up this recording and returns the files as soon as they are ready. Nothing is recorded or counted twice.` }],
+        structuredContent: { status: "working", parts_done: job.progress.done, parts_total: job.progress.total },
+      };
+    }
+    delivered(job);
+    if (!out.ok) return fail(apiErrorText(out.error, caller));
     try {
-      const rec = await recordScript(caller.apiKey!, a.script, {
-        lineVoice: steadyVoiceId(a.line_voice, DEFAULT_SETTINGS.lineVoice),
-        cueVoice: steadyVoiceId(a.cue_voice, DEFAULT_SETTINGS.cueVoice),
-        lineSpeed: a.speed ?? 0,
-        sentenceMs: a.sentence_pause_ms ?? DEFAULT_SETTINGS.sentenceMs,
-        paragraphMs: a.paragraph_pause_ms ?? DEFAULT_SETTINGS.paragraphMs,
-        countInSpoken: !!a.count_in && a.count_in !== "none",
-        countFrom: a.count_in && a.count_in !== "none" ? Number(a.count_in) : 3,
-        trackEnd: a.track_end || "none",
-        me: a.my_part || "",
-        myLines: a.my_part ? "gap" : "read",
-      });
+      const rec = out.value;
       const fmt = (s: number) => { const r = Math.max(1, Math.round(s)); return `${Math.floor(r / 60)}:${String(r % 60).padStart(2, "0")}`; };
       const n = (x: number, word: string) => `${x} ${word}${x === 1 ? "" : "s"}`;
       const trackLines = rec.tracks.map((t) => `${String(t.index + 1).padStart(2, "0")} ${t.title}: ${audioUrl(t.file_id)} (${fmt(t.duration)}, ${n(t.sentences, "sentence")})`);

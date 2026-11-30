@@ -22,6 +22,8 @@ Ask your assistant to read something aloud, and it calls FreeTTS and hands you a
 | `transcribe_audio` | A recording in (a file attached in ChatGPT, a public https link, or a file path in local mode), text out. Optional speaker labels, timestamps, and SRT or WebVTT subtitles. Up to 4 hours and 200 MB a recording. | FreeTTS PRO |
 | `get_transcript` | Collects the transcript of a long recording that `transcribe_audio` answered with a `job_id`. | FreeTTS PRO |
 
+**Long scripts:** `dialogue_to_speech` and `script_to_tracks` record several lines at a time. When a recording still needs more time than the client allows for one call (about 95 s for ChatGPT, 45 s for Claude, 50 s for others), the tool answers that it is still recording; the same call made again picks up that recording and returns the files, and nothing is recorded or counted twice.
+
 **Free without a key:** standard voices, 2,000 characters a call and a day per connection, 10 requests a minute, a short spoken "FreeTTS" tag at the end, files kept one hour.
 
 **With a FreeTTS key** (free account or PRO): the account's plan. PRO: HD and Signature voices, no tag, 10,000 characters a call, 1,000,000 a month, WAV, files kept 30 days, and the dialogue, Script mode and transcription tools. Keys: [freetts.org/dashboard](https://freetts.org/dashboard) (API keys).

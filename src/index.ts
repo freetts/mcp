@@ -4,13 +4,15 @@
 import express, { type Request, type Response, type NextFunction } from "express";
 import { fileURLToPath } from "node:url";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { appendFileSync, mkdirSync, readdirSync, unlinkSync } from "node:fs";
+import { mkdirSync, readdirSync, unlinkSync } from "node:fs";
 import { PRIVACY_HTML } from "./privacy.js";
 import { join } from "node:path";
 import { CONFIG, MCP_PATH, RESOURCE } from "./config.js";
 import { loadStore } from "./store.js";
 import { startAudioReaper, storedPath, storedZipPath, storedTextPath, TEXT_TYPES, type TextExt } from "./audio.js";
 import { startJobReaper } from "./jobs.js";
+import { startRecJobReaper } from "./recjobs.js";
+import { logLine } from "./log.js";
 import { mountOAuth, keyFromAccessToken, wwwAuthenticate } from "./oauth.js";
 import { PROTECTED_TOOLS, platformSpent, type Caller } from "./tools.js";
 import { createServer } from "./server.js";
@@ -21,11 +23,11 @@ import pkg from "../package.json" with { type: "json" };
 loadStore();
 startAudioReaper();
 startJobReaper();
+startRecJobReaper();
 mkdirSync(join(CONFIG.stateDir, "log"), { recursive: true });
 // Request logs are kept 30 days (the privacy notice says so): older daily files are deleted.
 const pruneLogs = () => { const cut = new Date(Date.now() - 30 * 86_400_000).toISOString().slice(0, 10); try { for (const f of readdirSync(join(CONFIG.stateDir, "log"))) if (/^\d{4}-\d{2}-\d{2}\.jsonl$/.test(f) && f.slice(0, 10) < cut) unlinkSync(join(CONFIG.stateDir, "log", f)); } catch { /* never fail on cleanup */ } };
 pruneLogs(); setInterval(pruneLogs, 6 * 3_600_000).unref();
-const logLine = (o: Record<string, unknown>) => { try { appendFileSync(join(CONFIG.stateDir, "log", `${new Date().toISOString().slice(0, 10)}.jsonl`), JSON.stringify({ t: new Date().toISOString(), ...o }) + "\n"); } catch { /* never fail a call for a log */ } };
 
 const app = express();
 app.set("trust proxy", true);
@@ -188,6 +190,15 @@ async function handleMcp(req: Request, res: Response): Promise<void> {
       else if (msg?.method === "initialize") logLine({ ev: "initialize", client: (msg.params as { clientInfo?: { name?: string; version?: string } })?.clientInfo || null, kind: caller.kind, platform: caller.platform || undefined, ip: caller.ip, ua: caller.userAgent });
       // Every other request by name (resources/read and the like), so host behaviour around the player can be traced. No content is logged.
       else if (msg?.method) logLine({ ev: "rpc", method: msg.method, uri: typeof (msg.params as { uri?: unknown })?.uri === "string" ? (msg.params as { uri: string }).uri : undefined, kind: caller.kind, platform: caller.platform || undefined, status: res.statusCode, bytes: Number(res.getHeader("content-length")) || undefined, ip: caller.ip, ua: caller.userAgent });
+    }
+  });
+  // A tool call the client closed before the answer (a host's time limit). "finish" never fires for
+  // these, so they used to leave no line at all; nginx logs them as 499.
+  res.on("close", () => {
+    if (req.method !== "POST" || res.writableFinished) return;
+    for (const m of Array.isArray(req.body) ? req.body : [req.body]) {
+      const msg = m as { method?: string; params?: { name?: string } };
+      if (msg?.method === "tools/call") logLine({ ev: "call_abandoned", tool: msg.params?.name, kind: caller.kind, plan: caller.plan || null, platform: caller.platform || undefined, ms: Date.now() - t0, ip: caller.ip, ua: caller.userAgent });
     }
   });
   await server.connect(transport);
